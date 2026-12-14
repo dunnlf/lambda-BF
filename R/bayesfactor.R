@@ -20,6 +20,7 @@
 #' @param importance_sampling boolean, whether to use importance sampling.
 #' @param a scale parameter for the variance prior.
 #' @param d shape parameter for the variance prior.
+#' @param jeffreys_prior boolean, whether to use Jeffreys prior computed on the mcc of `trees`
 #'
 #' @return list containing Bayes factor estimate 'bf', as well as bayes factors
 #' for each tree in 'bf_samples', optionally contains sampling traces
@@ -33,7 +34,7 @@
 #' 
 #' @export
 lambdaBF <-  function (trees, x, N_samples = 100, return_trace = F, importance_sampling = T,
-                        a = 3, d = 5) {
+                        a = 3, d = 5, jeffreys_prior = F) {
     if (class(trees) == "phylo") {
         trees <- list(tree = trees)
     }
@@ -62,6 +63,12 @@ lambdaBF <-  function (trees, x, N_samples = 100, return_trace = F, importance_s
     null_logs <- c()
 
     ultrametric_warn_flag <- 0
+
+    if (jeffreys_prior) {
+        mcc_tree <- phangorn::maxCladeCred(trees)
+        j_prior_cdf <- get_jeffreys_prior_cdf(mcc_tree, n_grid_points=1000)
+    }
+
 
     for (i in seq_along(trees)) {
         t <- trees[[i]]
@@ -131,9 +138,28 @@ lambdaBF <-  function (trees, x, N_samples = 100, return_trace = F, importance_s
                 dnorm(z, mean = lam_0, sd = 1/sqrt(logL_2nd_div))
             }
         })
-
-
-        if (is.nan(logL_2nd_div) | lam_0 > 0.99 | lam_0 < 0.01 | 
+        
+        if (jeffreys_prior) {
+            lam_samps <- sample_jeffreys_prior(N_samples, cdf=j_prior_cdf)
+            log_num <- c()
+            log_den <- c()
+            tryCatch(
+                for (lam in lam_samps) {
+                    log_num <- c(log_num, log_lhood_func(lam))
+                    log_den <- c(log_den, 0)
+                },
+                error = function(e) {
+                    warning(paste("Warning: possible numerical error for tree,", i, "trying slow likelihood \n minimum lambda-to-eigenvalue distance = ", min(abs(outer(lam_samps, 1/eig_t_i$values, '+')))))
+                    use_slow_lhood <- T
+                    for (lam in lam_samps) {
+                        log_num <- c(log_num, log_lhood_func(lam))
+                        log_den <- c(log_den, 0)
+                    }
+                }
+            )
+            sampling_methods <- c(sampling_methods, "jeffreys")
+        }
+        else {if (is.nan(logL_2nd_div) | lam_0 > 0.99 | lam_0 < 0.01 | 
             (!importance_sampling)) {
             lam_samps <- runif(N_samples)
             log_num <- c()
@@ -174,7 +200,8 @@ lambdaBF <-  function (trees, x, N_samples = 100, return_trace = F, importance_s
                 }
             )
             sampling_methods <- c(sampling_methods, "imp")
-        }
+        }}
+
         # apply same exponent trick to numerator and denominator
         # store exponents and logs to apply log-sum-exp to final result also
         lhood_null_i <- get_pagel_lhood(0, t_i, x_i, logarithm = T, a = a, d = d)
@@ -403,3 +430,88 @@ get_fast_pagel_lhood <- function(lam, z_1, z_x, v, T_age,  a, d, logarithm=F) {
     return(sqrt(1/(1+S)) * (a + S_x_x - ((S_1_x)**2)/(1+S))**(-0.5*(d+n)))
     }
 }
+
+
+#' Compute Fisher information for Pagel's lambda
+#' 
+#' 
+#'  
+#' @param tree phylo object.
+#' @param lam_range vector of lambda values.
+#'
+#' @return lam_range numeric vector of lambda values, cdf numeric vector of corresponding CDF values
+#' 
+#' 
+#' @export
+get_fisher_info <- function(tree, lam_range) {
+    if (!ape::is.ultrametric(tree)) {
+        stop("Fisher info: tree must be ultrametric")
+    }
+
+    vcv = ape::vcv.phylo(tree, corr=TRUE)
+
+    od_tree = vcv - diag(diag(vcv))
+    eigvals <- eigen(od_tree)$values
+
+    sapply(lam_range, function(lam) 0.5*sum((eigvals**2) / ((1 + lam*eigvals)**2)))
+}
+
+
+#' Compute Jeffreys prior CDF
+#' 
+#' Uses numerical integration to compute the CDF of the JEffrey's prior for lambda
+#' which is computed as the square root of the Fisher information
+#' 
+#'  
+#' @param tree phylo object.
+#' @param n_grid_points number of grid points to use for numerical integration.
+#'
+#' @return lam_range numeric vector of lambda values, cdf numeric vector of corresponding CDF values
+#' 
+#' @examples
+#' t <- ape::rcoal(10)
+#' j_prior_cdf <- get_jeffreys_prior_cdf(t, n_grid_points=1000)
+#' plot(j_prior_cdf$lam_range, j_prior_cdf$cdf, type='l', xlab=expression(lambda), ylab='CDF')
+#' 
+#' 
+#' @export
+get_jeffreys_prior_cdf <- function(tree, n_grid_points=1000) {
+  lam_range <- seq(0, 1, length.out=n_grid_points)
+  f_lam <- sqrt(get_fisher_info(tree, lam_range))
+  cumulative_integral <- pracma::cumtrapz(lam_range, f_lam)
+
+  normalized_cdf <- cumulative_integral / as.numeric(tail(cumulative_integral, n=1))
+  return(list(lam_range=lam_range, cdf=normalized_cdf))
+}
+
+
+
+#' Sample from Jeffreys prior
+#' 
+#' accepts precomputed CDF of Jeffreys prior and samples from it using probability integral transform
+#'  
+#' @param n_samples number of samples to draw
+#' @param cdf list containing lam_range and cdf, from get_jeffreys_prior_cdf
+#'
+#' @return vector of approximates samples from Jeffreys prior
+#' 
+#' @examples
+#' t <- ape::rcoal(10)
+#' j_prior_cdf <- get_jeffreys_prior_cdf(t, n_grid_points=1000)
+#' samples <- sample_jeffreys_prior(t, n_samples=10000, cdf=j_prior_cdf)
+#' hist(samples, breaks=50, freq=FALSE, main="Samples from Jeffreys Prior", xlab=expression(lambda))
+#' 
+#' @export
+sample_jeffreys_prior <- function(n_samples, cdf) {
+    lam_range <- cdf$lam_range
+    normalized_cdf <- cdf$cdf
+
+    u_samples <- runif(n_samples)
+    
+    # interpolation to invert CDF
+    sampled_lambdas <- approx(normalized_cdf, lam_range, xout=u_samples)$y
+    
+    return(sampled_lambdas)
+}
+
+
